@@ -21,6 +21,7 @@ static constexpr uintptr_t OFFSET_ENTITY_LIST = 0x0;
 
 struct Config {
     bool  menuOpen      = true;
+    bool  demoTargets   = true; // បើកដើម្បីសាក ESP + Aimbot Pull លើអេក្រង់ភ្លាមៗ
 
     // Combat
     bool  aimbotEnabled = false;
@@ -29,7 +30,7 @@ struct Config {
     float smoothness    = 0.45f;
 
     // ESP
-    bool  espEnabled    = false;
+    bool  espEnabled    = true;
     bool  espBox        = true;
     int   espBoxMode    = 0; // 0 = 2D, 1 = 3D
     bool  espName       = true;
@@ -70,6 +71,14 @@ struct PlayerEntity {
     float distance = 0.0f;
     bool  isEnemy  = true;
 };
+
+static void SetWindowClickThrough(HWND hwnd, bool clickThrough) {
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    LONG_PTR nextStyle = clickThrough ? (exStyle | WS_EX_TRANSPARENT) : (exStyle & ~WS_EX_TRANSPARENT);
+    if (nextStyle != exStyle) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, nextStyle);
+    }
+}
 
 static DWORD GetProcessIdByName(const wchar_t* procName) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -169,15 +178,48 @@ void PullMouseRelative(float dx, float dy, float smoothness) {
     SendInput(1, &input, sizeof(INPUT));
 }
 
-static void ReadGameState(float outMatrix[16], std::vector<PlayerEntity>& outEntities) {
+static void FillDemoState(float timeSec, float outMatrix[16], std::vector<PlayerEntity>& outEntities) {
+    // Orthographic-like demo matrix so world coordinates map cleanly onto screen space
+    float m[16] = {
+        0.012f, 0.0f,   0.0f,   0.0f,
+        0.0f,   0.012f, 0.0f,   0.0f,
+        0.0f,   0.0f,   0.001f, 0.0f,
+        0.0f,   0.0f,   0.0f,   1.0f
+    };
+    memcpy(outMatrix, m, sizeof(m));
+
+    outEntities.clear();
+
+    PlayerEntity p1{};
+    snprintf(p1.name, sizeof(p1.name), "Target_Alpha");
+    p1.pos = { sinf(timeSec * 1.1f) * 18.0f, -8.0f + cosf(timeSec * 0.8f) * 5.0f, 10.0f };
+    p1.distance = 85.0f;
+    p1.isEnemy = true;
+
+    PlayerEntity p2{};
+    snprintf(p2.name, sizeof(p2.name), "Target_Beta");
+    p2.pos = { cosf(timeSec * 0.9f) * 26.0f, 6.0f + sinf(timeSec * 1.3f) * 4.0f, 10.0f };
+    p2.distance = 140.0f;
+    p2.isEnemy = true;
+
+    outEntities.push_back(p1);
+    outEntities.push_back(p2);
+}
+
+static void ReadGameState(float timeSec, float outMatrix[16], std::vector<PlayerEntity>& outEntities) {
     outEntities.clear();
     memset(outMatrix, 0, sizeof(float) * 16);
 
     RefreshTargetProcess();
-    if (!g_TargetProc || g_BaseAddr == 0 || OFFSET_VIEW_MATRIX == 0) return;
 
-    ReadBuffer(g_BaseAddr + OFFSET_VIEW_MATRIX, outMatrix, sizeof(float) * 16);
-    (void)OFFSET_ENTITY_LIST;
+    if (g_TargetProc && g_BaseAddr != 0 && OFFSET_VIEW_MATRIX != 0) {
+        ReadBuffer(g_BaseAddr + OFFSET_VIEW_MATRIX, outMatrix, sizeof(float) * 16);
+        (void)OFFSET_ENTITY_LIST;
+    }
+
+    if (outEntities.empty() && g_Cfg.demoTargets) {
+        FillDemoState(timeSec, outMatrix, outEntities);
+    }
 }
 
 static void RunAimbotPull(const std::vector<PlayerEntity>& entities, const float viewMatrix[16], int screenW, int screenH) {
@@ -356,10 +398,11 @@ ImVec4 GetActiveColor(float timeSec) {
 void DrawMenu() {
     if (!g_Cfg.menuOpen) return;
 
-    ImGui::SetNextWindowSize(ImVec2(330, 410), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(340, 440), ImGuiCond_FirstUseEver);
     ImGui::Begin("OLIVER External [INSERT: Toggle | END: Exit]", &g_Cfg.menuOpen);
 
     ImGui::Text("PID: %lu | Base: 0x%llX", g_TargetPid, static_cast<unsigned long long>(g_BaseAddr));
+    ImGui::Checkbox("Demo Targets (Test ESP & Pull)", &g_Cfg.demoTargets);
     ImGui::Separator();
 
     if (ImGui::BeginTabBar("MainTabs")) {
@@ -420,13 +463,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     RegisterClassExW(&wc);
 
     HWND hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
         wc.lpszClassName, L"OliverOverlay",
         WS_POPUP, 0, 0, screenW, screenH,
         nullptr, nullptr, wc.hInstance, nullptr
     );
 
-    SetLayeredWindowAttributes(hwnd, RGB(0, 0, 0), 255, LWA_ALPHA);
+    SetLayeredWindowAttributes(hwnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
     MARGINS margins = { -1 };
     DwmExtendFrameIntoClientArea(hwnd, &margins);
 
@@ -461,21 +504,29 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         if (GetAsyncKeyState(VK_END) & 1) break;
         if (GetAsyncKeyState(VK_INSERT) & 1) {
             g_Cfg.menuOpen = !g_Cfg.menuOpen;
-            LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            if (g_Cfg.menuOpen)
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle & ~WS_EX_TRANSPARENT);
-            else
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TRANSPARENT);
         }
 
-        ReadGameState(viewMatrix, entities);
+        // ឱ្យចុចធ្លុះទៅផ្ទាំងផ្សេងបាន លើកលែងតែ cursor កំពុងស្ថិតលើផ្ទាំង Menu ពេល Menu បើក
+        bool hoverMenu = false;
+        if (g_Cfg.menuOpen) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ImGuiIO& io = ImGui::GetIO();
+            if (io.WantCaptureMouse) {
+                hoverMenu = true;
+            }
+            (void)pt;
+        }
+        SetWindowClickThrough(hwnd, !(g_Cfg.menuOpen && hoverMenu));
+
+        float timeSec = static_cast<float>(ImGui::GetTime());
+        ReadGameState(timeSec, viewMatrix, entities);
         RunAimbotPull(entities, viewMatrix, screenW, screenH);
 
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
-        float timeSec = static_cast<float>(ImGui::GetTime());
         DrawOverlay(timeSec, viewMatrix, entities, screenW, screenH);
         DrawMenu();
 
