@@ -1,8 +1,11 @@
 #include <Windows.h>
+#include <TlHelp32.h>
 #include <dwmapi.h>
 #include <d3d11.h>
 #include <cmath>
+#include <cfloat>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "imgui.h"
@@ -11,6 +14,11 @@
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dwmapi.lib")
+
+// កំណត់ឈ្មោះ process និង offsets តាមហ្គេមដែលអ្នកអាន memory បាន
+static constexpr const wchar_t* TARGET_PROCESS_NAME = L"RobloxPlayerBeta.exe";
+static constexpr uintptr_t OFFSET_VIEW_MATRIX = 0x0;
+static constexpr uintptr_t OFFSET_ENTITY_LIST = 0x0;
 
 struct Config {
     bool  menuOpen      = true;
@@ -39,6 +47,10 @@ static ID3D11DeviceContext*    g_pd3dDeviceContext    = nullptr;
 static IDXGISwapChain*         g_pSwapChain           = nullptr;
 static ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
 
+static DWORD     g_TargetPid  = 0;
+static HANDLE    g_TargetProc = nullptr;
+static uintptr_t g_BaseAddr   = 0;
+
 struct Vec3 {
     float x = 0.0f;
     float y = 0.0f;
@@ -54,11 +66,76 @@ struct Vec2 {
 };
 
 struct PlayerEntity {
-    const char* name     = "Player";
-    Vec3        pos      { 0.0f, 0.0f, 0.0f };
-    float       distance = 0.0f;
-    bool        isEnemy  = true;
+    char  name[32] = "Player";
+    Vec3  pos      { 0.0f, 0.0f, 0.0f };
+    float distance = 0.0f;
+    bool  isEnemy  = true;
 };
+
+static DWORD GetProcessIdByName(const wchar_t* procName) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    DWORD pid = 0;
+
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, procName) == 0) {
+                pid = pe.th32ProcessID;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pid;
+}
+
+static uintptr_t GetModuleBaseAddress(DWORD pid, const wchar_t* modName) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    uintptr_t base = 0;
+
+    if (Module32FirstW(snap, &me)) {
+        do {
+            if (_wcsicmp(me.szModule, modName) == 0) {
+                base = reinterpret_cast<uintptr_t>(me.modBaseAddr);
+                break;
+            }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    return base;
+}
+
+template <typename T>
+static bool ReadMem(uintptr_t addr, T& outVal) {
+    if (!g_TargetProc || addr == 0) return false;
+    SIZE_T bytesRead = 0;
+    return ReadProcessMemory(g_TargetProc, reinterpret_cast<LPCVOID>(addr), &outVal, sizeof(T), &bytesRead) &&
+           bytesRead == sizeof(T);
+}
+
+static void RefreshTargetProcess() {
+    DWORD pid = GetProcessIdByName(TARGET_PROCESS_NAME);
+    if (pid == 0) {
+        if (g_TargetProc) { CloseHandle(g_TargetProc); g_TargetProc = nullptr; }
+        g_TargetPid = 0;
+        g_BaseAddr = 0;
+        return;
+    }
+
+    if (pid != g_TargetPid || !g_TargetProc) {
+        if (g_TargetProc) CloseHandle(g_TargetProc);
+        g_TargetPid = pid;
+        g_TargetProc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
+        g_BaseAddr = GetModuleBaseAddress(pid, TARGET_PROCESS_NAME);
+    }
+}
 
 // ViewMatrix 4x4 (row-major 16 floats)
 bool WorldToScreen(const Vec3& world, Vec2& outScreen, const float m[16], int screenW, int screenH) {
@@ -89,6 +166,48 @@ void PullMouseRelative(float dx, float dy, float smoothness) {
     SendInput(1, &input, sizeof(INPUT));
 }
 
+static void ReadGameState(float outMatrix[16], std::vector<PlayerEntity>& outEntities) {
+    outEntities.clear();
+    memset(outMatrix, 0, sizeof(float) * 16);
+
+    RefreshTargetProcess();
+    if (!g_TargetProc || g_BaseAddr == 0 || OFFSET_VIEW_MATRIX == 0) return;
+
+    ReadMem<float[16]>(g_BaseAddr + OFFSET_VIEW_MATRIX, outMatrix);
+
+    // ភ្ជាប់ loop អាន entities តាមโครงสร้าง memory និង OFFSET_ENTITY_LIST របស់ហ្គេម
+    (void)OFFSET_ENTITY_LIST;
+}
+
+static void RunAimbotPull(const std::vector<PlayerEntity>& entities, const float viewMatrix[16], int screenW, int screenH) {
+    if (!g_Cfg.aimbotEnabled || !g_Cfg.pullCursor || g_Cfg.menuOpen) return;
+    if (!(GetAsyncKeyState(VK_RBUTTON) & 0x8000)) return;
+
+    float cx = screenW * 0.5f;
+    float cy = screenH * 0.5f;
+    float bestDist = g_Cfg.aimbotFov;
+    Vec2 bestScreen{};
+    bool found = false;
+
+    for (const auto& p : entities) {
+        if (!p.isEnemy || p.distance > g_Cfg.maxDistance) continue;
+        Vec3 aimWorld = p.pos + Vec3{ 0.0f, 5.2f, 0.0f };
+        Vec2 s{};
+        if (!WorldToScreen(aimWorld, s, viewMatrix, screenW, screenH)) continue;
+
+        float dist2D = hypotf(s.x - cx, s.y - cy);
+        if (dist2D < bestDist) {
+            bestDist = dist2D;
+            bestScreen = s;
+            found = true;
+        }
+    }
+
+    if (found) {
+        PullMouseRelative(bestScreen.x - cx, bestScreen.y - cy, g_Cfg.smoothness);
+    }
+}
+
 static void DrawPlayerEsp(ImDrawList* draw, const PlayerEntity& p, const float viewMatrix[16], int screenW, int screenH, ImU32 col) {
     if (p.distance > g_Cfg.maxDistance) return;
 
@@ -105,7 +224,6 @@ static void DrawPlayerEsp(ImDrawList* draw, const PlayerEntity& p, const float v
 
     if (g_Cfg.espBox) {
         if (g_Cfg.espBoxMode == 1) {
-            // 3D Box (8 corners, 12 edges)
             float hx = 1.6f, hy = 3.0f, hz = 1.6f;
             Vec3 corners3D[8] = {
                 { p.pos.x - hx, p.pos.y + hy * 2.0f, p.pos.z - hz },
@@ -138,7 +256,6 @@ static void DrawPlayerEsp(ImDrawList* draw, const PlayerEntity& p, const float v
                 }
             }
         } else {
-            // 2D Box
             draw->AddRect(ImVec2(left, top), ImVec2(left + boxW, top + boxH), col, 0.0f, 0, 1.3f);
         }
     }
@@ -238,12 +355,15 @@ ImVec4 GetActiveColor(float timeSec) {
 void DrawMenu() {
     if (!g_Cfg.menuOpen) return;
 
-    ImGui::SetNextWindowSize(ImVec2(330, 390), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(330, 410), ImGuiCond_FirstUseEver);
     ImGui::Begin("OLIVER External [INSERT: Toggle | END: Exit]", &g_Cfg.menuOpen);
+
+    ImGui::Text("PID: %lu | Base: 0x%llX", g_TargetPid, static_cast<unsigned long long>(g_BaseAddr));
+    ImGui::Separator();
 
     if (ImGui::BeginTabBar("MainTabs")) {
         if (ImGui::BeginTabItem("Combat")) {
-            ImGui::Checkbox("Aimbot", &g_Cfg.aimbotEnabled);
+            ImGui::Checkbox("Aimbot (Hold RMB)", &g_Cfg.aimbotEnabled);
             ImGui::Checkbox("Pull Cursor (SendInput)", &g_Cfg.pullCursor);
             ImGui::SliderFloat("Aimbot FOV", &g_Cfg.aimbotFov, 50.0f, 500.0f, "%.0f");
             ImGui::SliderFloat("Smoothness", &g_Cfg.smoothness, 0.05f, 1.0f, "%.2f");
@@ -275,7 +395,7 @@ void DrawMenu() {
     ImGui::End();
 }
 
-void DrawOverlay(float timeSec, int screenW, int screenH) {
+void DrawOverlay(float timeSec, const float viewMatrix[16], const std::vector<PlayerEntity>& entities, int screenW, int screenH) {
     ImDrawList* draw = ImGui::GetBackgroundDrawList();
     ImVec2 center(screenW * 0.5f, screenH * 0.5f);
 
@@ -285,18 +405,8 @@ void DrawOverlay(float timeSec, int screenW, int screenH) {
 
     if (g_Cfg.espEnabled) {
         ImU32 col = ImGui::ColorConvertFloat4ToU32(GetActiveColor(timeSec));
-
-        // ភ្ជាប់ viewMatrix[16] និង entities ដែលអានបានពី memory របស់ហ្គេមគោលដៅ
-        static const float identityMatrix[16] = {
-            1.f, 0.f, 0.f, 0.f,
-            0.f, 1.f, 0.f, 0.f,
-            0.f, 0.f, 1.f, 0.f,
-            0.f, 0.f, 0.f, 1.f
-        };
-        std::vector<PlayerEntity> entities;
-
         for (const auto& p : entities) {
-            DrawPlayerEsp(draw, p, identityMatrix, screenW, screenH, col);
+            DrawPlayerEsp(draw, p, viewMatrix, screenW, screenH, col);
         }
     }
 }
@@ -334,6 +444,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 
+    float viewMatrix[16]{};
+    std::vector<PlayerEntity> entities;
+
     bool running = true;
     while (running) {
         MSG msg;
@@ -354,12 +467,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TRANSPARENT);
         }
 
+        ReadGameState(viewMatrix, entities);
+        RunAimbotPull(entities, viewMatrix, screenW, screenH);
+
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
         float timeSec = static_cast<float>(ImGui::GetTime());
-        DrawOverlay(timeSec, screenW, screenH);
+        DrawOverlay(timeSec, viewMatrix, entities, screenW, screenH);
         DrawMenu();
 
         ImGui::Render();
@@ -371,6 +487,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         g_pSwapChain->Present(1, 0);
     }
 
+    if (g_TargetProc) CloseHandle(g_TargetProc);
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
