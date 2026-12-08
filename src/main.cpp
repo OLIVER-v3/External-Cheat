@@ -15,7 +15,6 @@
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dwmapi.lib")
 
-// កំណត់ឈ្មោះ process និង offsets តាមហ្គេមដែលអ្នកអាន memory បាន
 static constexpr const wchar_t* TARGET_PROCESS_NAME = L"RobloxPlayerBeta.exe";
 static constexpr uintptr_t OFFSET_VIEW_MATRIX = 0x0;
 static constexpr uintptr_t OFFSET_ENTITY_LIST = 0x0;
@@ -112,12 +111,16 @@ static uintptr_t GetModuleBaseAddress(DWORD pid, const wchar_t* modName) {
     return base;
 }
 
+static bool ReadBuffer(uintptr_t addr, void* dst, size_t size) {
+    if (!g_TargetProc || addr == 0 || !dst || size == 0) return false;
+    SIZE_T bytesRead = 0;
+    return ReadProcessMemory(g_TargetProc, reinterpret_cast<LPCVOID>(addr), dst, size, &bytesRead) &&
+           bytesRead == size;
+}
+
 template <typename T>
 static bool ReadMem(uintptr_t addr, T& outVal) {
-    if (!g_TargetProc || addr == 0) return false;
-    SIZE_T bytesRead = 0;
-    return ReadProcessMemory(g_TargetProc, reinterpret_cast<LPCVOID>(addr), &outVal, sizeof(T), &bytesRead) &&
-           bytesRead == sizeof(T);
+    return ReadBuffer(addr, &outVal, sizeof(T));
 }
 
 static void RefreshTargetProcess() {
@@ -173,9 +176,7 @@ static void ReadGameState(float outMatrix[16], std::vector<PlayerEntity>& outEnt
     RefreshTargetProcess();
     if (!g_TargetProc || g_BaseAddr == 0 || OFFSET_VIEW_MATRIX == 0) return;
 
-    ReadMem<float[16]>(g_BaseAddr + OFFSET_VIEW_MATRIX, outMatrix);
-
-    // ភ្ជាប់ loop អាន entities តាមโครงสร้าง memory និង OFFSET_ENTITY_LIST របស់ហ្គេម
+    ReadBuffer(g_BaseAddr + OFFSET_VIEW_MATRIX, outMatrix, sizeof(float) * 16);
     (void)OFFSET_ENTITY_LIST;
 }
 
@@ -326,7 +327,7 @@ bool CreateDeviceD3D(HWND hWnd) {
     const D3D_FEATURE_LEVEL featureLevelArray[2] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
     HRESULT res = D3D11CreateDeviceAndSwapChain(
         nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-        featureLevelArray, 2, D3D_SDK_VERSION, &sd,
+        featureLevelArray, 2, D3D11_SDK_VERSION, &sd,
         &g_pSwapChain, &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext
     );
     if (FAILED(res)) return false;
