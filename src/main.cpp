@@ -20,25 +20,26 @@ static constexpr uintptr_t OFFSET_VIEW_MATRIX = 0x0;
 static constexpr uintptr_t OFFSET_ENTITY_LIST = 0x0;
 
 struct Config {
-    bool  menuOpen      = true;
-    bool  demoTargets   = true; // បើកដើម្បីសាក ESP + Aimbot Pull លើអេក្រង់ភ្លាមៗ
+    bool  menuOpen         = true;
+    bool  forceClickThrough = false; // បើកបើចង់ចុចធ្លុះជានិច្ច
+    bool  demoTargets      = true;
 
     // Combat
-    bool  aimbotEnabled = false;
-    bool  pullCursor    = true;
-    float aimbotFov     = 250.0f;
-    float smoothness    = 0.45f;
+    bool  aimbotEnabled    = false;
+    bool  pullCursor       = true;
+    float aimbotFov        = 250.0f;
+    float smoothness       = 0.45f;
 
     // ESP
-    bool  espEnabled    = true;
-    bool  espBox        = true;
-    int   espBoxMode    = 0; // 0 = 2D, 1 = 3D
-    bool  espName       = true;
-    bool  espDistance   = true;
-    bool  espTracer     = false;
-    bool  espRgb        = false;
-    float espColor[3]   = { 1.0f, 0.2f, 0.2f };
-    float maxDistance   = 1500.0f;
+    bool  espEnabled       = true;
+    bool  espBox           = true;
+    int   espBoxMode       = 0; // 0 = 2D, 1 = 3D
+    bool  espName          = true;
+    bool  espDistance      = true;
+    bool  espTracer        = false;
+    bool  espRgb           = false;
+    float espColor[3]      = { 1.0f, 0.2f, 0.2f };
+    float maxDistance      = 1500.0f;
 };
 
 static Config g_Cfg;
@@ -149,7 +150,6 @@ static void RefreshTargetProcess() {
     }
 }
 
-// ViewMatrix 4x4 (row-major 16 floats)
 bool WorldToScreen(const Vec3& world, Vec2& outScreen, const float m[16], int screenW, int screenH) {
     float clipW = m[3] * world.x + m[7] * world.y + m[11] * world.z + m[15];
     if (clipW < 0.01f) return false;
@@ -178,8 +178,13 @@ void PullMouseRelative(float dx, float dy, float smoothness) {
     SendInput(1, &input, sizeof(INPUT));
 }
 
+static void ReadPlayersFromMemory(std::vector<PlayerEntity>& outEntities) {
+    if (!g_TargetProc || g_BaseAddr == 0 || OFFSET_ENTITY_LIST == 0) return;
+    // Hook ready for valid entity list / instance traversal offsets
+    (void)outEntities;
+}
+
 static void FillDemoState(float timeSec, float outMatrix[16], std::vector<PlayerEntity>& outEntities) {
-    // Orthographic-like demo matrix so world coordinates map cleanly onto screen space
     float m[16] = {
         0.012f, 0.0f,   0.0f,   0.0f,
         0.0f,   0.012f, 0.0f,   0.0f,
@@ -214,8 +219,9 @@ static void ReadGameState(float timeSec, float outMatrix[16], std::vector<Player
 
     if (g_TargetProc && g_BaseAddr != 0 && OFFSET_VIEW_MATRIX != 0) {
         ReadBuffer(g_BaseAddr + OFFSET_VIEW_MATRIX, outMatrix, sizeof(float) * 16);
-        (void)OFFSET_ENTITY_LIST;
     }
+
+    ReadPlayersFromMemory(outEntities);
 
     if (outEntities.empty() && g_Cfg.demoTargets) {
         FillDemoState(timeSec, outMatrix, outEntities);
@@ -395,47 +401,60 @@ ImVec4 GetActiveColor(float timeSec) {
     return ImVec4(g_Cfg.espColor[0], g_Cfg.espColor[1], g_Cfg.espColor[2], 1.0f);
 }
 
-void DrawMenu() {
+static bool IsCursorInsideRect(const ImVec2& pos, const ImVec2& size) {
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return false;
+    float mx = static_cast<float>(pt.x);
+    float my = static_cast<float>(pt.y);
+    return (mx >= pos.x && mx <= pos.x + size.x && my >= pos.y && my <= pos.y + size.y);
+}
+
+void DrawMenu(bool& outHoverMenu) {
+    outHoverMenu = false;
     if (!g_Cfg.menuOpen) return;
 
-    ImGui::SetNextWindowSize(ImVec2(340, 440), ImGuiCond_FirstUseEver);
-    ImGui::Begin("OLIVER External [INSERT: Toggle | END: Exit]", &g_Cfg.menuOpen);
+    ImGui::SetNextWindowSize(ImVec2(340, 460), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("OLIVER External [INSERT: Toggle | END: Exit]", &g_Cfg.menuOpen)) {
+        ImVec2 winPos = ImGui::GetWindowPos();
+        ImVec2 winSize = ImGui::GetWindowSize();
+        outHoverMenu = IsCursorInsideRect(winPos, winSize) || ImGui::IsWindowFocused() || ImGui::IsAnyItemActive();
 
-    ImGui::Text("PID: %lu | Base: 0x%llX", g_TargetPid, static_cast<unsigned long long>(g_BaseAddr));
-    ImGui::Checkbox("Demo Targets (Test ESP & Pull)", &g_Cfg.demoTargets);
-    ImGui::Separator();
+        ImGui::Text("PID: %lu | Base: 0x%llX", g_TargetPid, static_cast<unsigned long long>(g_BaseAddr));
+        ImGui::Checkbox("Demo Targets (Test ESP & Pull)", &g_Cfg.demoTargets);
+        ImGui::Checkbox("Force Click-Through", &g_Cfg.forceClickThrough);
+        ImGui::Separator();
 
-    if (ImGui::BeginTabBar("MainTabs")) {
-        if (ImGui::BeginTabItem("Combat")) {
-            ImGui::Checkbox("Aimbot (Hold RMB)", &g_Cfg.aimbotEnabled);
-            ImGui::Checkbox("Pull Cursor (SendInput)", &g_Cfg.pullCursor);
-            ImGui::SliderFloat("Aimbot FOV", &g_Cfg.aimbotFov, 50.0f, 500.0f, "%.0f");
-            ImGui::SliderFloat("Smoothness", &g_Cfg.smoothness, 0.05f, 1.0f, "%.2f");
-            ImGui::EndTabItem();
-        }
-
-        if (ImGui::BeginTabItem("ESP")) {
-            ImGui::Checkbox("Enable ESP", &g_Cfg.espEnabled);
-            ImGui::Checkbox("Box ESP", &g_Cfg.espBox);
-            ImGui::RadioButton("2D Box", &g_Cfg.espBoxMode, 0);
-            ImGui::SameLine();
-            ImGui::RadioButton("3D Box", &g_Cfg.espBoxMode, 1);
-
-            ImGui::Checkbox("Name ESP", &g_Cfg.espName);
-            ImGui::Checkbox("Distance ESP", &g_Cfg.espDistance);
-            ImGui::Checkbox("Tracer Line", &g_Cfg.espTracer);
-            ImGui::SliderFloat("Max Distance", &g_Cfg.maxDistance, 200.0f, 3000.0f, "%.0f");
-
-            ImGui::Separator();
-            ImGui::Checkbox("RGB Rainbow Mode", &g_Cfg.espRgb);
-            if (!g_Cfg.espRgb) {
-                ImGui::ColorEdit3("Select Color", g_Cfg.espColor);
+        if (ImGui::BeginTabBar("MainTabs")) {
+            if (ImGui::BeginTabItem("Combat")) {
+                ImGui::Checkbox("Aimbot (Hold RMB)", &g_Cfg.aimbotEnabled);
+                ImGui::Checkbox("Pull Cursor (SendInput)", &g_Cfg.pullCursor);
+                ImGui::SliderFloat("Aimbot FOV", &g_Cfg.aimbotFov, 50.0f, 500.0f, "%.0f");
+                ImGui::SliderFloat("Smoothness", &g_Cfg.smoothness, 0.05f, 1.0f, "%.2f");
+                ImGui::EndTabItem();
             }
-            ImGui::EndTabItem();
-        }
-        ImGui::EndTabBar();
-    }
 
+            if (ImGui::BeginTabItem("ESP")) {
+                ImGui::Checkbox("Enable ESP", &g_Cfg.espEnabled);
+                ImGui::Checkbox("Box ESP", &g_Cfg.espBox);
+                ImGui::RadioButton("2D Box", &g_Cfg.espBoxMode, 0);
+                ImGui::SameLine();
+                ImGui::RadioButton("3D Box", &g_Cfg.espBoxMode, 1);
+
+                ImGui::Checkbox("Name ESP", &g_Cfg.espName);
+                ImGui::Checkbox("Distance ESP", &g_Cfg.espDistance);
+                ImGui::Checkbox("Tracer Line", &g_Cfg.espTracer);
+                ImGui::SliderFloat("Max Distance", &g_Cfg.maxDistance, 200.0f, 3000.0f, "%.0f");
+
+                ImGui::Separator();
+                ImGui::Checkbox("RGB Rainbow Mode", &g_Cfg.espRgb);
+                if (!g_Cfg.espRgb) {
+                    ImGui::ColorEdit3("Select Color", g_Cfg.espColor);
+                }
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+    }
     ImGui::End();
 }
 
@@ -490,6 +509,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
 
     float viewMatrix[16]{};
     std::vector<PlayerEntity> entities;
+    bool hoverMenu = false;
 
     bool running = true;
     while (running) {
@@ -506,18 +526,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             g_Cfg.menuOpen = !g_Cfg.menuOpen;
         }
 
-        // ឱ្យចុចធ្លុះទៅផ្ទាំងផ្សេងបាន លើកលែងតែ cursor កំពុងស្ថិតលើផ្ទាំង Menu ពេល Menu បើក
-        bool hoverMenu = false;
-        if (g_Cfg.menuOpen) {
-            POINT pt{};
-            GetCursorPos(&pt);
-            ImGuiIO& io = ImGui::GetIO();
-            if (io.WantCaptureMouse) {
-                hoverMenu = true;
-            }
-            (void)pt;
-        }
-        SetWindowClickThrough(hwnd, !(g_Cfg.menuOpen && hoverMenu));
+        bool shouldClickThrough = g_Cfg.forceClickThrough || !(g_Cfg.menuOpen && hoverMenu);
+        SetWindowClickThrough(hwnd, shouldClickThrough);
 
         float timeSec = static_cast<float>(ImGui::GetTime());
         ReadGameState(timeSec, viewMatrix, entities);
@@ -528,7 +538,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         ImGui::NewFrame();
 
         DrawOverlay(timeSec, viewMatrix, entities, screenW, screenH);
-        DrawMenu();
+        DrawMenu(hoverMenu);
 
         ImGui::Render();
         const float clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
