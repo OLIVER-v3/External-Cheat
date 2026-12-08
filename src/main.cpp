@@ -3,6 +3,7 @@
 #include <d3d11.h>
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 #include "imgui.h"
 #include "imgui_impl_win32.h"
@@ -12,22 +13,24 @@
 #pragma comment(lib, "dwmapi.lib")
 
 struct Config {
-    bool  menuOpen       = true;
+    bool  menuOpen      = true;
+
     // Combat
-    bool  aimbotEnabled  = false;
-    bool  pullCursor     = true;
-    float aimbotFov      = 250.0f;
-    float smoothness     = 0.45f;
+    bool  aimbotEnabled = false;
+    bool  pullCursor    = true;
+    float aimbotFov     = 250.0f;
+    float smoothness    = 0.45f;
+
     // ESP
-    bool  espEnabled     = false;
-    bool  espBox         = true;
-    int   espBoxMode     = 0; // 0 = 2D, 1 = 3D
-    bool  espName        = true;
-    bool  espDistance    = true;
-    bool  espTracer      = false;
-    bool  espRgb         = false;
-    float espColor[3]    = { 1.0f, 0.2f, 0.2f };
-    float maxDistance    = 1500.0f;
+    bool  espEnabled    = false;
+    bool  espBox        = true;
+    int   espBoxMode    = 0; // 0 = 2D, 1 = 3D
+    bool  espName       = true;
+    bool  espDistance   = true;
+    bool  espTracer     = false;
+    bool  espRgb        = false;
+    float espColor[3]   = { 1.0f, 0.2f, 0.2f };
+    float maxDistance   = 1500.0f;
 };
 
 static Config g_Cfg;
@@ -35,6 +38,130 @@ static ID3D11Device*           g_pd3dDevice           = nullptr;
 static ID3D11DeviceContext*    g_pd3dDeviceContext    = nullptr;
 static IDXGISwapChain*         g_pSwapChain           = nullptr;
 static ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
+
+struct Vec3 {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+
+    Vec3 operator+(const Vec3& rhs) const { return { x + rhs.x, y + rhs.y, z + rhs.z }; }
+    Vec3 operator-(const Vec3& rhs) const { return { x - rhs.x, y - rhs.y, z - rhs.z }; }
+};
+
+struct Vec2 {
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
+struct PlayerEntity {
+    const char* name     = "Player";
+    Vec3        pos      { 0.0f, 0.0f, 0.0f };
+    float       distance = 0.0f;
+    bool        isEnemy  = true;
+};
+
+// ViewMatrix 4x4 (row-major 16 floats)
+bool WorldToScreen(const Vec3& world, Vec2& outScreen, const float m[16], int screenW, int screenH) {
+    float clipW = m[3] * world.x + m[7] * world.y + m[11] * world.z + m[15];
+    if (clipW < 0.01f) return false;
+
+    float clipX = m[0] * world.x + m[4] * world.y + m[8]  * world.z + m[12];
+    float clipY = m[1] * world.x + m[5] * world.y + m[9]  * world.z + m[13];
+
+    float ndcX = clipX / clipW;
+    float ndcY = clipY / clipW;
+
+    outScreen.x = (screenW * 0.5f) * (1.0f + ndcX);
+    outScreen.y = (screenH * 0.5f) * (1.0f - ndcY);
+    return true;
+}
+
+void PullMouseRelative(float dx, float dy, float smoothness) {
+    int moveX = static_cast<int>(dx * smoothness * 0.5f);
+    int moveY = static_cast<int>(dy * smoothness * 0.5f);
+    if (moveX == 0 && moveY == 0) return;
+
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = moveX;
+    input.mi.dy = moveY;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE;
+    SendInput(1, &input, sizeof(INPUT));
+}
+
+static void DrawPlayerEsp(ImDrawList* draw, const PlayerEntity& p, const float viewMatrix[16], int screenW, int screenH, ImU32 col) {
+    if (p.distance > g_Cfg.maxDistance) return;
+
+    Vec2 feet2D{}, head2D{};
+    Vec3 headWorld = p.pos + Vec3{ 0.0f, 6.0f, 0.0f };
+    if (!WorldToScreen(p.pos, feet2D, viewMatrix, screenW, screenH)) return;
+    if (!WorldToScreen(headWorld, head2D, viewMatrix, screenW, screenH)) return;
+
+    float boxH = fabsf(feet2D.y - head2D.y);
+    if (boxH < 2.0f) return;
+    float boxW = boxH * 0.55f;
+    float left = head2D.x - boxW * 0.5f;
+    float top  = head2D.y;
+
+    if (g_Cfg.espBox) {
+        if (g_Cfg.espBoxMode == 1) {
+            // 3D Box (8 corners, 12 edges)
+            float hx = 1.6f, hy = 3.0f, hz = 1.6f;
+            Vec3 corners3D[8] = {
+                { p.pos.x - hx, p.pos.y + hy * 2.0f, p.pos.z - hz },
+                { p.pos.x + hx, p.pos.y + hy * 2.0f, p.pos.z - hz },
+                { p.pos.x + hx, p.pos.y + hy * 2.0f, p.pos.z + hz },
+                { p.pos.x - hx, p.pos.y + hy * 2.0f, p.pos.z + hz },
+                { p.pos.x - hx, p.pos.y,               p.pos.z - hz },
+                { p.pos.x + hx, p.pos.y,               p.pos.z - hz },
+                { p.pos.x + hx, p.pos.y,               p.pos.z + hz },
+                { p.pos.x - hx, p.pos.y,               p.pos.z + hz },
+            };
+
+            Vec2 s[8]{};
+            bool allOk = true;
+            for (int i = 0; i < 8; ++i) {
+                if (!WorldToScreen(corners3D[i], s[i], viewMatrix, screenW, screenH)) {
+                    allOk = false;
+                    break;
+                }
+            }
+            if (allOk) {
+                static const int edges[12][2] = {
+                    {0,1},{1,2},{2,3},{3,0},
+                    {4,5},{5,6},{6,7},{7,4},
+                    {0,4},{1,5},{2,6},{3,7}
+                };
+                for (int e = 0; e < 12; ++e) {
+                    draw->AddLine(ImVec2(s[edges[e][0]].x, s[edges[e][0]].y),
+                                  ImVec2(s[edges[e][1]].x, s[edges[e][1]].y), col, 1.4f);
+                }
+            }
+        } else {
+            // 2D Box
+            draw->AddRect(ImVec2(left, top), ImVec2(left + boxW, top + boxH), col, 0.0f, 0, 1.3f);
+        }
+    }
+
+    if (g_Cfg.espName) {
+        ImVec2 textSize = ImGui::CalcTextSize(p.name);
+        draw->AddText(ImVec2(head2D.x - textSize.x * 0.5f, top - textSize.y - 3.0f),
+                      IM_COL32(255, 255, 255, 255), p.name);
+    }
+
+    if (g_Cfg.espDistance) {
+        char distBuf[32];
+        snprintf(distBuf, sizeof(distBuf), "[%.0fm]", p.distance);
+        ImVec2 dSize = ImGui::CalcTextSize(distBuf);
+        draw->AddText(ImVec2(head2D.x - dSize.x * 0.5f, feet2D.y + 3.0f),
+                      IM_COL32(220, 220, 235, 255), distBuf);
+    }
+
+    if (g_Cfg.espTracer) {
+        draw->AddLine(ImVec2(screenW * 0.5f, static_cast<float>(screenH)),
+                      ImVec2(feet2D.x, feet2D.y), col, 1.0f);
+    }
+}
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -82,7 +209,7 @@ bool CreateDeviceD3D(HWND hWnd) {
     const D3D_FEATURE_LEVEL featureLevelArray[2] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
     HRESULT res = D3D11CreateDeviceAndSwapChain(
         nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-        featureLevelArray, 2, D3D11_SDK_VERSION, &sd,
+        featureLevelArray, 2, D3D_SDK_VERSION, &sd,
         &g_pSwapChain, &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext
     );
     if (FAILED(res)) return false;
@@ -148,10 +275,9 @@ void DrawMenu() {
     ImGui::End();
 }
 
-void DrawOverlay(float timeSec) {
+void DrawOverlay(float timeSec, int screenW, int screenH) {
     ImDrawList* draw = ImGui::GetBackgroundDrawList();
-    ImGuiIO& io = ImGui::GetIO();
-    ImVec2 center(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f);
+    ImVec2 center(screenW * 0.5f, screenH * 0.5f);
 
     if (g_Cfg.aimbotEnabled) {
         draw->AddCircle(center, g_Cfg.aimbotFov, IM_COL32(90, 130, 255, 220), 64, 1.5f);
@@ -159,9 +285,19 @@ void DrawOverlay(float timeSec) {
 
     if (g_Cfg.espEnabled) {
         ImU32 col = ImGui::ColorConvertFloat4ToU32(GetActiveColor(timeSec));
-        // ត្រង់នេះភ្ជាប់ Memory Reader + WorldToScreen របស់ហ្គេមគោលដៅ
-        // ដើម្បីគូរ 2D/3D Box, Name, Distance, Tracer (គ្មាន HP bar)
-        (void)col;
+
+        // ភ្ជាប់ viewMatrix[16] និង entities ដែលអានបានពី memory របស់ហ្គេមគោលដៅ
+        static const float identityMatrix[16] = {
+            1.f, 0.f, 0.f, 0.f,
+            0.f, 1.f, 0.f, 0.f,
+            0.f, 0.f, 1.f, 0.f,
+            0.f, 0.f, 0.f, 1.f
+        };
+        std::vector<PlayerEntity> entities;
+
+        for (const auto& p : entities) {
+            DrawPlayerEsp(draw, p, identityMatrix, screenW, screenH, col);
+        }
     }
 }
 
@@ -223,7 +359,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
         ImGui::NewFrame();
 
         float timeSec = static_cast<float>(ImGui::GetTime());
-        DrawOverlay(timeSec);
+        DrawOverlay(timeSec, screenW, screenH);
         DrawMenu();
 
         ImGui::Render();
