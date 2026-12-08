@@ -1,9 +1,9 @@
-name: Build Windows EXE
+name: Build External Cheat
 
 on:
-  push:
-    branches: [ "main", "master" ]
   workflow_dispatch:
+  push:
+    branches: [ "main" ]
 
 jobs:
   build:
@@ -14,14 +14,15 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Configure CMake
-        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+        run: cmake -B build
 
-      - name: Build Release EXE
+      - name: Build Release
         run: cmake --build build --config Release
 
-      - name: Upload EXE Artifact
+      - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OliverExternal-x64
-          path: build/Release/OliverExternal.exe
-          
+          name: OliverExternal-Windows-x64
+          path: |
+            build/Release/*.exe
+            build/*.exe
