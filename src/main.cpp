@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <initializer_list>
 
 #include "imgui.h"
 #include "imgui_impl_win32.h"
@@ -16,30 +17,37 @@
 #pragma comment(lib, "dwmapi.lib")
 
 static constexpr const wchar_t* TARGET_PROCESS_NAME = L"RobloxPlayerBeta.exe";
-static constexpr uintptr_t OFFSET_VIEW_MATRIX = 0x0;
-static constexpr uintptr_t OFFSET_ENTITY_LIST = 0x0;
+
+// =========================================================================
+// ⚠️ OFFSETS (អ្នកត្រូវយកលេខពិតពី Cheat Engine មកដាក់នៅទីនេះ)
+// =========================================================================
+static constexpr uintptr_t OFFSET_VISUAL_ENGINE = 0x0; // ឧទាហរណ៍: 0x67C2958
+static constexpr uintptr_t OFFSET_VIEW_MATRIX   = 0x0; // ឧទាហរណ៍: 0x4D0
+static constexpr uintptr_t OFFSET_FAKE_DATAMODEL= 0x0; // ឧទាហរណ៍: 0x67C2958
+static constexpr uintptr_t OFFSET_DATAMODEL     = 0x0; // ឧទាហរណ៍: 0x1B8
+static constexpr uintptr_t OFFSET_WORKSPACE     = 0x0; // ឧទាហរណ៍: 0x178
 
 struct Config {
-    bool  menuOpen         = true;
-    bool  forceClickThrough = false; // បើកបើចង់ចុចធ្លុះជានិច្ច
-    bool  demoTargets      = true;
+    bool  menuOpen          = true;
+    bool  forceClickThrough = false;
+    bool  demoTargets       = true;
 
     // Combat
-    bool  aimbotEnabled    = false;
-    bool  pullCursor       = true;
-    float aimbotFov        = 250.0f;
-    float smoothness       = 0.45f;
+    bool  aimbotEnabled     = false;
+    bool  pullCursor        = true;
+    float aimbotFov         = 250.0f;
+    float smoothness        = 0.45f;
 
     // ESP
-    bool  espEnabled       = true;
-    bool  espBox           = true;
-    int   espBoxMode       = 0; // 0 = 2D, 1 = 3D
-    bool  espName          = true;
-    bool  espDistance      = true;
-    bool  espTracer        = false;
-    bool  espRgb           = false;
-    float espColor[3]      = { 1.0f, 0.2f, 0.2f };
-    float maxDistance      = 1500.0f;
+    bool  espEnabled        = true;
+    bool  espBox            = true;
+    int   espBoxMode        = 0; // 0 = 2D, 1 = 3D
+    bool  espName           = true;
+    bool  espDistance       = true;
+    bool  espTracer         = false;
+    bool  espRgb            = false;
+    float espColor[3]       = { 1.0f, 0.2f, 0.2f };
+    float maxDistance       = 1500.0f;
 };
 
 static Config g_Cfg;
@@ -51,6 +59,7 @@ static ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
 static DWORD     g_TargetPid  = 0;
 static HANDLE    g_TargetProc = nullptr;
 static uintptr_t g_BaseAddr   = 0;
+static float     g_ViewMatrix[16] = { 0 };
 
 struct Vec3 {
     float x = 0.0f;
@@ -133,6 +142,18 @@ static bool ReadMem(uintptr_t addr, T& outVal) {
     return ReadBuffer(addr, &outVal, sizeof(T));
 }
 
+// ✅ ReadChain សម្រាប់អាន Pointer ច្រើនកម្រិត
+template <typename T>
+static T ReadChain(uintptr_t base, std::initializer_list<uintptr_t> offsets) {
+    uintptr_t addr = base;
+    for (uintptr_t offset : offsets) {
+        if (!ReadMem<uintptr_t>(addr + offset, addr)) return T{};
+    }
+    T outVal;
+    ReadMem<T>(addr, outVal);
+    return outVal;
+}
+
 static void RefreshTargetProcess() {
     DWORD pid = GetProcessIdByName(TARGET_PROCESS_NAME);
     if (pid == 0) {
@@ -179,9 +200,29 @@ void PullMouseRelative(float dx, float dy, float smoothness) {
 }
 
 static void ReadPlayersFromMemory(std::vector<PlayerEntity>& outEntities) {
-    if (!g_TargetProc || g_BaseAddr == 0 || OFFSET_ENTITY_LIST == 0) return;
-    // Hook ready for valid entity list / instance traversal offsets
-    (void)outEntities;
+    if (!g_TargetProc || g_BaseAddr == 0) return;
+
+    // ប្រសិនបើ Offsets ទាំងអស់ស្មើ 0 (មិនទាន់មាន) វានឹងរត់ទៅ Demo វិញ
+    if (OFFSET_VISUAL_ENGINE == 0 || OFFSET_FAKE_DATAMODEL == 0) return;
+
+    // --- ១. ទាញយក ViewMatrix ---
+    uintptr_t visualEngine = ReadChain<uintptr_t>(g_BaseAddr, { OFFSET_VISUAL_ENGINE });
+    if (visualEngine) {
+        ReadBuffer(visualEngine + OFFSET_VIEW_MATRIX, g_ViewMatrix, sizeof(float) * 16);
+    }
+
+    // --- ២. ទាញយក DataModel ---
+    uintptr_t fakeDataModel = ReadChain<uintptr_t>(g_BaseAddr, { OFFSET_FAKE_DATAMODEL });
+    if (!fakeDataModel) return;
+    uintptr_t dataModel = ReadChain<uintptr_t>(fakeDataModel, { OFFSET_DATAMODEL });
+    if (!dataModel) return;
+
+    // --- ៣. ទាញយក Workspace ---
+    uintptr_t workspace = ReadChain<uintptr_t>(dataModel, { OFFSET_WORKSPACE });
+    if (!workspace) return;
+
+    // (នៅទីនេះ អ្នកត្រូវបន្ថែមកូដ Loop ដើម្បីអាន Player ពី Workspace ឬ Players service)
+    // ព្រោះការអាន Array/Children ទាមទារ Pointer Path ជាក់លាក់
 }
 
 static void FillDemoState(float timeSec, float outMatrix[16], std::vector<PlayerEntity>& outEntities) {
@@ -217,12 +258,13 @@ static void ReadGameState(float timeSec, float outMatrix[16], std::vector<Player
 
     RefreshTargetProcess();
 
-    if (g_TargetProc && g_BaseAddr != 0 && OFFSET_VIEW_MATRIX != 0) {
-        ReadBuffer(g_BaseAddr + OFFSET_VIEW_MATRIX, outMatrix, sizeof(float) * 16);
+    if (g_TargetProc && g_BaseAddr != 0) {
+        ReadPlayersFromMemory(outEntities);
+        // ចម្លង ViewMatrix ដែលអានបានទៅឱ្យ outMatrix
+        memcpy(outMatrix, g_ViewMatrix, sizeof(float) * 16);
     }
 
-    ReadPlayersFromMemory(outEntities);
-
+    // ប្រសិនបើគ្មាន Player ពិត (ឬ Offsets = 0) ហើយ Demo បើក វានឹងបង្ហាញ Demo
     if (outEntities.empty() && g_Cfg.demoTargets) {
         FillDemoState(timeSec, outMatrix, outEntities);
     }
